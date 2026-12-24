@@ -105,20 +105,29 @@ func handler(w http.ResponseWriter, r *http.Request) {
 }
 ```
 
-`User` has `Subject` (the IdP's stable `sub`), `Name` (for display, not an
-identifier), `Email` and `Groups`. The local account yields
+`User` has `Subject` (the IdP's stable `sub`), `Username` (`preferred_username`,
+for logs), `DisplayName` (the `name` claim, falling back to the username, email
+and subject: what to show a person), `Email` and `Groups`; `Name` is deprecated.
+None of them but `Subject` is an identifier. The local account yields
 `Subject: "local:<username>"`, `Name: <username>` and no groups; the `local:`
 namespace is reserved for it, so no IdP subject can collide with it.
 
 - `WithScopes` is an option, not an environment variable: which scopes an app
-  needs belongs to its code, not to a deployment. `openid` is always requested.
-  The IdP has to allow them for the client too.
-- **Groups need the `groups` scope.** Some providers (Authelia by default)
-  serve them from the UserInfo endpoint rather than in the ID token; the gate
-  asks UserInfo when groups were requested and the ID token has none. If groups
-  were asked for and cannot be read (UserInfo fails, or answers for a different
-  subject), **the sign-in fails**: an app that decides by groups must not get a
-  user whose groups are unknown. A user with no groups at all signs in normally.
+  needs belongs to its code, not to a deployment. They are sent as given, with
+  `openid` added if missing. The IdP has to allow them for the client too.
+- **Claims the ID token lacks are read from UserInfo.** Some providers
+  (Authelia by default) grant `profile`, `email` and `groups` but serve their
+  claims only from the UserInfo endpoint. When the ID token lacks a claim one of
+  the asked-for scopes covers (`profile`: `preferred_username` and `name`;
+  `email`: `email`; `groups`: `groups`), the gate asks UserInfo too, and the ID
+  token's own values win.
+- **Groups need the `groups` scope.** If groups were asked for and cannot be
+  read (UserInfo fails, or answers for a different subject), **the sign-in
+  fails**: an app that decides by groups must not get a user whose groups are
+  unknown. A user with no groups at all signs in normally. The profile and
+  email only show who is signed in: if UserInfo cannot be read for them, the
+  user signs in with what the ID token has, and the gate logs a warning (but
+  UserInfo answering for a different subject always fails the sign-in).
 - The identity lives in the signed session cookie, so it is as old as the
   sign-in. **A change of group at the IdP takes effect at the next sign-in**,
   which with a sliding session can be days; set `WithSessionTTL` to the staleness

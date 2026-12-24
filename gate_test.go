@@ -44,6 +44,7 @@ type fakeIdP struct {
 	denyLogin bool              // authorize returns access_denied
 
 	idClaims     map[string]any // extra claims in the id_token
+	noUserinfo   bool           // discovery names no userinfo_endpoint
 	userinfo     map[string]any // served by /userinfo; nil: the endpoint answers 404
 	userinfoSub  string         // the "sub" /userinfo reports; default user-1
 	scopes       []string       // the scope parameter of the last authorize request
@@ -67,15 +68,21 @@ func newFakeIdP(t *testing.T) *fakeIdP {
 	t.Cleanup(func() { l.Close() })
 
 	f.mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{
+		d := map[string]any{
 			"issuer":                                f.URL,
 			"authorization_endpoint":                f.URL + "/authorize",
 			"token_endpoint":                        f.URL + "/token",
 			"jwks_uri":                              f.URL + "/jwks",
 			"userinfo_endpoint":                     f.URL + "/userinfo",
 			"id_token_signing_alg_values_supported": []string{"RS256"},
-		})
+		}
+		f.mu.Lock()
+		if f.noUserinfo {
+			delete(d, "userinfo_endpoint")
+		}
+		f.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(d)
 	})
 	f.mux.HandleFunc("/jwks", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

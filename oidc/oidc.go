@@ -250,13 +250,22 @@ type claims struct {
 	hasGroups         bool
 }
 
-// identity builds the authenticated identity. Some providers (Authelia by
-// default) serve the profile and groups only from the UserInfo endpoint, so
-// when groups were asked for and the ID token has none, UserInfo is asked too.
-// It is not optional then: an app that asked for groups decides who may do
-// what by them, so a login whose groups cannot be read fails rather than carry
-// on without them. A user with no groups at all is fine, and is told apart
-// from "could not ask" by the call succeeding.
+// identity builds the authenticated identity. A provider may grant a scope and
+// still leave its claims out of the ID token, serving them only from the
+// UserInfo endpoint: Authelia does so by default for profile, email and
+// groups. So when the ID token lacks a claim that an asked-for scope covers
+// (profile: preferred_username and name; email: email; groups: groups),
+// UserInfo is asked too, and fills what the ID token lacks; the ID token's own
+// values win.
+//
+// For groups it is not optional: an app that asked for groups decides who may
+// do what by them, so a login whose groups cannot be read fails rather than
+// carry on without them. A user with no groups at all is fine, and is told
+// apart from "could not ask" by the call succeeding. The profile and email are
+// for showing who is signed in, so a UserInfo that cannot be read leaves them
+// as the ID token has them, with a warning; a provider with no UserInfo
+// endpoint is not asked. Whatever the reason, UserInfo that answers for
+// another subject fails the login.
 func (m *Method) identity(ctx context.Context, s *providerState, tok *oauth2.Token, idToken *goidc.IDToken) (shell.Identity, error) {
 	var c claims
 	if err := idToken.Claims(&c); err != nil {
@@ -268,32 +277,56 @@ func (m *Method) identity(ctx context.Context, s *providerState, tok *oauth2.Tok
 	}
 	_, c.hasGroups = raw["groups"]
 
-	if wantsGroups(m.cfg.Scopes) && !c.hasGroups {
-		ui, err := s.provider.UserInfo(ctx, oauth2.StaticTokenSource(tok))
-		if err != nil {
-			return shell.Identity{}, fmt.Errorf("userinfo: %w", err)
-		}
-		if ui.Subject != idToken.Subject {
-			return shell.Identity{}, errors.New("userinfo is for a different subject than the id_token")
-		}
-		var fromInfo claims
-		if err := ui.Claims(&fromInfo); err != nil {
+	scopes := scopesOrDefault(m.cfg.Scopes)
+	needGroups := asks(scopes, "groups") && !c.hasGroups
+	needProfile := asks(scopes, "profile") && (c.PreferredUsername == "" || c.Name == "") ||
+		asks(scopes, "email") && c.Email == ""
+	if needGroups || (needProfile && s.provider.UserInfoEndpoint() != "") {
+		fromInfo, err := userInfo(ctx, s, tok, idToken.Subject)
+		switch {
+		case err == nil:
+			if c.PreferredUsername == "" {
+				c.PreferredUsername = fromInfo.PreferredUsername
+			}
+			if c.Name == "" {
+				c.Name = fromInfo.Name
+			}
+			if c.Email == "" {
+				c.Email = fromInfo.Email
+			}
+			if needGroups {
+				c.Groups = fromInfo.Groups
+			}
+		case needGroups, errors.Is(err, errOtherSubject):
 			return shell.Identity{}, err
+		default:
+			m.sh.Log().Warn("auth: the provider's UserInfo could not be read, so the user's name and email are only what the ID token has",
+				"sub", idToken.Subject, "err", err)
 		}
-		// The ID token's own values win; UserInfo fills what it lacks.
-		if c.PreferredUsername == "" {
-			c.PreferredUsername = fromInfo.PreferredUsername
-		}
-		if c.Name == "" {
-			c.Name = fromInfo.Name
-		}
-		if c.Email == "" {
-			c.Email = fromInfo.Email
-		}
-		c.Groups = fromInfo.Groups
 	}
 
 	return shell.Identity{Subject: idToken.Subject, Username: c.PreferredUsername, DisplayName: c.Name, Email: c.Email, Groups: c.Groups}, nil
+}
+
+// errOtherSubject is UserInfo answering for someone other than the ID token's
+// subject.
+var errOtherSubject = errors.New("userinfo is for a different subject than the id_token")
+
+// userInfo reads the claims the provider's UserInfo endpoint has for the
+// signed-in subject.
+func userInfo(ctx context.Context, s *providerState, tok *oauth2.Token, subject string) (claims, error) {
+	ui, err := s.provider.UserInfo(ctx, oauth2.StaticTokenSource(tok))
+	if err != nil {
+		return claims{}, fmt.Errorf("userinfo: %w", err)
+	}
+	if ui.Subject != subject {
+		return claims{}, errOtherSubject
+	}
+	var c claims
+	if err := ui.Claims(&c); err != nil {
+		return claims{}, fmt.Errorf("userinfo: %w", err)
+	}
+	return c, nil
 }
 
 // scopesOrDefault is what is asked of the provider: the configured scopes, or
@@ -315,9 +348,10 @@ func scopesOrDefault(scopes []string) []string {
 	return append(out, scopes...)
 }
 
-func wantsGroups(scopes []string) bool {
+// asks reports whether scope is among the scopes asked for.
+func asks(scopes []string, scope string) bool {
 	for _, s := range scopes {
-		if s == "groups" {
+		if s == scope {
 			return true
 		}
 	}

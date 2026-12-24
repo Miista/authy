@@ -51,18 +51,73 @@ func signInOIDC(t *testing.T, app string) *http.Client {
 
 func TestOIDCUserFromTheIDTokenWithoutAskingUserInfo(t *testing.T) {
 	idp := newFakeIdP(t)
-	idp.idClaims = map[string]any{"preferred_username": "alice", "groups": []string{"admins", "users"}}
+	idp.idClaims = map[string]any{"preferred_username": "alice", "name": "Alice", "groups": []string{"admins", "users"}}
 	idp.Start()
 	app, _ := oidcApp(t, idp, "openid", "profile", "email", "groups")
 	w, code := whoami(t, signInOIDC(t, app), app)
-	if code != 200 || !w.OK || w.User.Subject != "user-1" || w.User.Name != "alice" || w.User.Email != "a@example.com" {
+	if code != 200 || !w.OK || w.User.Subject != "user-1" || w.User.Name != "alice" || w.User.DisplayName != "Alice" || w.User.Email != "a@example.com" {
 		t.Fatalf("%d %+v", code, w)
 	}
 	if strings.Join(w.User.Groups, ",") != "admins,users" {
 		t.Errorf("groups = %v", w.User.Groups)
 	}
 	if idp.userinfoHits != 0 {
-		t.Error("UserInfo was called although the id_token had the groups")
+		t.Error("UserInfo was called although the id_token had every claim the scopes cover")
+	}
+}
+
+// Authelia grants the profile scope but serves the name and username only from
+// UserInfo. An app on the default scopes, which asks for no groups, still gets
+// them, and still gets no groups.
+func TestOIDCProfileOnlyInUserInfoIsFetched(t *testing.T) {
+	idp := newFakeIdP(t)
+	idp.userinfo = map[string]any{"preferred_username": "alice", "name": "Alice", "email": "other@example.com", "groups": []string{"admins"}}
+	idp.Start()
+	app, _ := oidcApp(t, idp) // the default scopes: openid profile email
+	w, code := whoami(t, signInOIDC(t, app), app)
+	if code != 200 || !w.OK || w.User.Subject != "user-1" || w.User.Username != "alice" || w.User.DisplayName != "Alice" || w.User.Name != "alice" {
+		t.Fatalf("%d %+v", code, w)
+	}
+	if w.User.Email != "a@example.com" {
+		t.Errorf("email = %q: the id_token's own value wins", w.User.Email)
+	}
+	if len(w.User.Groups) != 0 || idp.userinfoHits != 1 {
+		t.Errorf("groups %v, UserInfo hits %d: an app that did not ask for groups gets none, from one UserInfo call", w.User.Groups, idp.userinfoHits)
+	}
+}
+
+// The profile is for showing who is signed in: if UserInfo cannot be read, or
+// the provider has none, the user signs in as the ID token has them. UserInfo
+// that answers for someone else is never fine.
+func TestOIDCProfileThatCannotBeReadFromUserInfo(t *testing.T) {
+	for name, tt := range map[string]struct {
+		setup  func(*fakeIdP)
+		signIn bool
+		hits   int
+	}{
+		"UserInfo fails":               {func(f *fakeIdP) { f.userinfo = nil }, true, 1},
+		"the provider has no UserInfo": {func(f *fakeIdP) { f.noUserinfo = true }, true, 0},
+		"UserInfo is for someone else": {func(f *fakeIdP) {
+			f.userinfo = map[string]any{"preferred_username": "mallory"}
+			f.userinfoSub = "someone-else"
+		}, false, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			idp := newFakeIdP(t)
+			tt.setup(idp)
+			idp.Start()
+			app, _ := oidcApp(t, idp)
+			w, code := whoami(t, signInOIDC(t, app), app)
+			if signedIn := code == 200 && w.OK; signedIn != tt.signIn {
+				t.Fatalf("signed in %v, want %v: %d %+v", signedIn, tt.signIn, code, w)
+			}
+			if tt.signIn && (w.User.Subject != "user-1" || w.User.Username != "" || w.User.Email != "a@example.com") {
+				t.Errorf("%+v", w.User)
+			}
+			if idp.userinfoHits != tt.hits {
+				t.Errorf("UserInfo hits = %d, want %d", idp.userinfoHits, tt.hits)
+			}
+		})
 	}
 }
 
@@ -117,8 +172,9 @@ func TestOIDCLoginFailsWhenGroupsWereAskedForButCannotBeRead(t *testing.T) {
 	}
 }
 
-func TestOIDCWithoutTheGroupsScopeNeverAsksUserInfo(t *testing.T) {
+func TestOIDCWithoutTheGroupsScopeNeverAsksUserInfoForThem(t *testing.T) {
 	idp := newFakeIdP(t)
+	idp.idClaims = map[string]any{"preferred_username": "alice", "name": "Alice"} // the profile is all there
 	idp.userinfo = map[string]any{"groups": []string{"admins"}}
 	idp.Start()
 	app, _ := oidcApp(t, idp) // the default scopes
